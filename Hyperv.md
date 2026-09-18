@@ -16,4 +16,9 @@ Install-WindowsFeature -Name Hyper-V -IncludeManagementTools -Restart
 
 Enable-WindowsOptionalFeature -Online -FeatureName "TelnetClient"
 
+
+wsl --install
+wsl --update
+wsl --set-default-version 2
+
 ~~~
