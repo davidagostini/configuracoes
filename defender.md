@@ -9,6 +9,7 @@ Add-MpPreference -ExclusionProcess "genexus.exe"
 Add-MpPreference -ExclusionProcess "msbuild.exe"
 
 Add-MpPreference -ExclusionProcess "dotnet.exe"
+Add-MpPreference -ExclusionProcess "csc.exe"
 
 Add-MpPreference -ExclusionPath "C:\modelos"
 
