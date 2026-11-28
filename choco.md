@@ -19,6 +19,9 @@ choco install choco-upgrade-all-at-startup -y
 
 choco install urlrewrite -y
 choco install iis-arr -y
+
+choco install sqllocaldb --version=16.0.1000.6 -y
+
 rem choco install sql-server-2022 -y
 choco install sql-server-2025 -y
 choco install sql-server-management-studio -y
