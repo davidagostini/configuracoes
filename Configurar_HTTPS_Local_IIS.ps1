@@ -12,6 +12,7 @@
       nome completo (FQDN), 127.0.0.1, ::1, os IPv4 da maquina e -NomesExtras.
    2. Guarda no repositorio "WebHosting" (o do IIS) e confia nele em "Raiz Confiavel" (Chrome/Edge/.NET passam a aceitar).
    3. Liga o certificado ao http.sys na porta -Porta (443): troca o binding existente, mantendo o Application ID do IIS.
+      Garante tambem que o site IIS escolhido tenha o binding HTTPS e esteja iniciado.
    4. Remove certificados antigos criados por este script (mesmo nome amigavel).
    5. Reinicia o IIS (iisreset) e confere o handshake TLS para cada nome (localhost, maquina, FQDN).
 
@@ -21,6 +22,7 @@
 .PARAMETER Anos           Validade do certificado em anos (padrao 20).
 .PARAMETER NomesExtras    Outros nomes DNS ou IPs para o SAN (ex.: 'dev.local','10.0.0.5').
 .PARAMETER Porta          Porta HTTPS (padrao 443).
+.PARAMETER NomeSite       Site IIS a configurar; por padrao usa Default Web Site ou o unico site existente.
 .PARAMETER SemIPs         Nao inclui os IPs da maquina no SAN (so nomes + 127.0.0.1 + ::1).
 .PARAMETER SemReiniciarIIS  Nao roda o iisreset no fim.
 .PARAMETER Verificar      So mostra o estado atual (binding, certificados, handshake). Nao altera nada, nao exige Administrador.
@@ -43,6 +45,7 @@ param(
     [int]$Anos = 20,
     [string[]]$NomesExtras = @(),
     [int]$Porta = 443,
+    [string]$NomeSite = '',
     [switch]$SemIPs,
     [switch]$SemReiniciarIIS,
     [switch]$Verificar
@@ -88,6 +91,22 @@ $nomesTeste = @('localhost', $hostName, $fqdn) | Select-Object -Unique
 
 if ($Verificar) {
     Write-Host "== Estado atual (nada sera alterado) =="
+    $dll = Join-Path $env:windir 'System32\inetsrv\Microsoft.Web.Administration.dll'
+    if (Test-Path -LiteralPath $dll) {
+        try {
+            Add-Type -Path $dll
+            $diagnosticoIIS = New-Object Microsoft.Web.Administration.ServerManager
+            try {
+                if ($diagnosticoIIS.Sites.Count -eq 0) { Write-Host 'Nenhum site IIS encontrado.' }
+                foreach ($site in $diagnosticoIIS.Sites) {
+                    Write-Host ("Site IIS: {0} - {1}" -f $site.Name, $site.State)
+                    foreach ($binding in $site.Bindings) {
+                        Write-Host ("  {0} {1}" -f $binding.Protocol, $binding.BindingInformation)
+                    }
+                }
+            } finally { $diagnosticoIIS.Dispose() }
+        } catch { Write-Warning "Nao foi possivel consultar os sites IIS: $($_.Exception.Message)" }
+    } else { Write-Warning 'IIS ou biblioteca de administracao nao encontrados.' }
     foreach ($ip in "0.0.0.0:$Porta", "[::]:$Porta") {
         $b = Get-Binding $ip
         if ($b) { Write-Host ("binding {0}: hash {1} store {2} appid {3}" -f $ip, $b.Hash, $b.Store, $b.AppId) } else { Write-Host "binding ${ip}: (nenhum)" }
@@ -103,11 +122,43 @@ if (-not (Test-Admin)) {
     Write-Host 'Reabrindo como Administrador...'
     $exe = (Get-Process -Id $PID).Path
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-Anos', $Anos, '-Porta', $Porta)
+    if ($NomeSite) { $argList += @('-NomeSite', "`"$NomeSite`"") }
     if ($NomesExtras.Count) { $argList += @('-NomesExtras', ($NomesExtras -join ',')) }
     if ($SemIPs) { $argList += '-SemIPs' }
     if ($SemReiniciarIIS) { $argList += '-SemReiniciarIIS' }
     Start-Process -FilePath $exe -ArgumentList $argList -Verb RunAs -Wait
     return
+}
+
+# Verificar IIS e escolher o site antes de alterar certificados ou bindings.
+$iisAssembly = Join-Path $env:windir 'System32\inetsrv\Microsoft.Web.Administration.dll'
+if (-not (Test-Path -LiteralPath $iisAssembly)) {
+    throw 'IIS ou as ferramentas de administracao nao foram encontrados. Instale o IIS antes de executar.'
+}
+Add-Type -Path $iisAssembly
+$iis = New-Object Microsoft.Web.Administration.ServerManager
+try {
+    $sites = @(foreach ($site in $iis.Sites) { $site })
+    if ($NomeSite) {
+        $siteAlvo = $sites | Where-Object { $_.Name -eq $NomeSite } | Select-Object -First 1
+        if (-not $siteAlvo) { throw "Site IIS '$NomeSite' nao encontrado." }
+    } else {
+        $siteAlvo = $sites | Where-Object { $_.Name -eq 'Default Web Site' } | Select-Object -First 1
+        if (-not $siteAlvo -and $sites.Count -eq 1) { $siteAlvo = $sites[0] }
+        if (-not $siteAlvo) { throw 'Nao foi possivel escolher um site IIS. Informe -NomeSite com o nome desejado.' }
+    }
+    $NomeSite = $siteAlvo.Name
+    $bindingEsperado = "*:${Porta}:"
+    foreach ($site in $sites) {
+        foreach ($binding in $site.Bindings) {
+            if ($binding.Protocol -eq 'https' -and $binding.BindingInformation -eq $bindingEsperado -and $site.Name -ne $NomeSite) {
+                throw "O binding HTTPS $bindingEsperado ja pertence ao site '$($site.Name)'. Escolha esse site com -NomeSite ou revise o conflito."
+            }
+        }
+    }
+    Write-Host "Site IIS selecionado: $NomeSite"
+} finally {
+    $iis.Dispose()
 }
 
 Write-Host "== 1/5 Certificado =="
@@ -143,10 +194,29 @@ foreach ($ip in "0.0.0.0:$Porta", "[::]:$Porta") {
     Write-Host "OK $ip (appid $app)"
 }
 
-Write-Host "== 4/5 Limpeza de certificados antigos =="
-Get-ChildItem Cert:\LocalMachine\My, Cert:\LocalMachine\WebHosting, Cert:\LocalMachine\Root |
-    Where-Object { ($_.FriendlyName -like "$Prefixo*" -or $_.FriendlyName -like 'IIS local 20 anos*' -or $_.FriendlyName -like 'IIS local localhost+*') -and $_.Thumbprint -ne $thumb } |
-    ForEach-Object { Write-Host "removendo $($_.Thumbprint) $($_.FriendlyName)"; Remove-Item $_.PSPath -Force }
+Write-Host "== Site IIS e binding HTTPS =="
+$iis = New-Object Microsoft.Web.Administration.ServerManager
+try {
+    $siteAlvo = $iis.Sites[$NomeSite]
+    if (-not $siteAlvo) { throw "Site IIS '$NomeSite' nao esta mais disponivel." }
+    $bindingEsperado = "*:${Porta}:"
+    $bindingExistente = @($siteAlvo.Bindings | Where-Object {
+        $_.Protocol -eq 'https' -and $_.BindingInformation -eq $bindingEsperado
+    })
+    if ($bindingExistente.Count -eq 0) {
+        $siteAlvo.Bindings.Add($bindingEsperado, 'https') | Out-Null
+        $iis.CommitChanges()
+        Write-Host "Binding HTTPS $bindingEsperado criado no site '$NomeSite'."
+    } else {
+        Write-Host "Binding HTTPS $bindingEsperado ja existe no site '$NomeSite'."
+    }
+    if ($siteAlvo.State -ne [Microsoft.Web.Administration.ObjectState]::Started) {
+        $siteAlvo.Start() | Out-Null
+        Write-Host "Site '$NomeSite' iniciado."
+    }
+} finally {
+    $iis.Dispose()
+}
 
 Write-Host "== 5/5 IIS e conferencia =="
 if (-not $SemReiniciarIIS) { & iisreset | Out-Null; Start-Sleep -Seconds 3 }
@@ -156,4 +226,8 @@ if (($res | Where-Object { -not $_.Ok -or $_.Thumbprint -ne $thumb }).Count -gt 
     Write-Warning 'Alguma conferencia falhou (nome nao confere, certificado diferente ou IIS ainda subindo). Rode com -Verificar em alguns segundos.'
     exit 2
 }
+Write-Host "== 4/5 Limpeza de certificados antigos =="
+Get-ChildItem Cert:\LocalMachine\My, Cert:\LocalMachine\WebHosting, Cert:\LocalMachine\Root |
+    Where-Object { ($_.FriendlyName -like "$Prefixo*" -or $_.FriendlyName -like 'IIS local 20 anos*' -or $_.FriendlyName -like 'IIS local localhost+*') -and $_.Thumbprint -ne $thumb } |
+    ForEach-Object { Write-Host "removendo $($_.Thumbprint) $($_.FriendlyName)"; Remove-Item $_.PSPath -Force }
 Write-Host 'Pronto: https://localhost, https://<nome da maquina> e https://<FQDN> com certificado valido. Feche e reabra o navegador.'
