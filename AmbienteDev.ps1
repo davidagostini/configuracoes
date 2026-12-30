@@ -277,7 +277,10 @@ function Assert-Target {
         if ($NewName -notmatch '^(?![0-9]+$)[A-Za-z0-9][A-Za-z0-9-]{0,13}[A-Za-z0-9]$') {throw 'Supply a valid 2-15 character Windows computer name.'}
         if ((Get-CimInstance Win32_ComputerSystem).PartOfDomain) {throw 'Clone mode supports a standalone workgroup only.'}
         $stamp=Join-Path $Root 'source-uuid.txt'
-        if (!(Test-Path $stamp) -or (Get-Content $stamp -Raw).Trim() -eq (Get-CimInstance Win32_ComputerSystemProduct).UUID) {
+        $current=[guid](Get-CimInstance Win32_ComputerSystemProduct).UUID
+        if (!(Test-Path $stamp)) {throw 'No base identity recorded.'}
+        $source=[guid](Get-Content $stamp -Raw).Trim()
+        if ($source -eq [guid]::Empty -or $current -eq [guid]::Empty -or $source -eq $current) {
             throw 'Clone requires a different SMBIOS UUID from the recorded source.'
         }
     }
@@ -998,6 +1001,47 @@ function Install-Updates {
     }
     throw 'Rescan after eight update passes.'
 }
+function Clear-BootstrapCopy {
+    $dir=Join-Path $Root 'bootstrap-2.8.0'
+    $zip="$dir.zip"
+    $original=Join-Path $env:ProgramData 'chocolatey\lib\chocolatey\chocolatey.nupkg'
+    if (!(Test-Path -LiteralPath $zip -PathType Leaf) -or !(Test-Path -LiteralPath $original -PathType Leaf)) {return}
+    $expected='EE434A25EE80583A667647F117BD9D18DFCE4AEFBB3B17BF05F5A54A63641A93'
+    foreach ($item in $zip,$original) {
+        if ((Get-FileHash -LiteralPath $item).Hash -ne $expected) {return}
+    }
+    if (Test-Path -LiteralPath $dir) {
+        if ((Get-Item -LiteralPath $dir).Attributes -band [IO.FileAttributes]::ReparsePoint) {return}
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $arc=[IO.Compression.ZipFile]::OpenRead($zip)
+        try {
+            $pending=New-Object 'Collections.Generic.Stack[string]'
+            $pending.Push($dir)
+            $dirs=New-Object 'Collections.Generic.Stack[string]'
+            while ($pending.Count) {
+                $path=$pending.Pop()
+                $dirs.Push($path)
+                foreach ($item in Get-ChildItem -LiteralPath $path -Force) {
+                    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {continue}
+                    if ($item.PSIsContainer) {$pending.Push($item.FullName);continue}
+                    $name=$item.FullName.Substring($dir.Length+1).Replace('\','/')
+                    $entry=$arc.GetEntry($name)
+                    if (!$entry) {$entry=$arc.GetEntry($name.Replace('/','\'))}
+                    if (!$entry -or $entry.Length -ne $item.Length) {continue}
+                    $stream=$entry.Open()
+                    try {$h=(Get-FileHash -InputStream $stream -Algorithm SHA256).Hash} finally {$stream.Dispose()}
+                    if ((Get-FileHash -LiteralPath $item.FullName).Hash -eq $h) {Remove-Item -LiteralPath $item.FullName -Force}
+                }
+            }
+            while ($dirs.Count) {
+                $path=$dirs.Pop()
+                if (!(Get-ChildItem -LiteralPath $path -Force)) {[IO.Directory]::Delete($path,$false)}
+            }
+        } finally {$arc.Dispose()}
+    }
+    Remove-Item -LiteralPath $zip
+    Write-Status 'Removed redundant bootstrap downloads. Original Chocolatey package verified.'
+}
 function Clear-DevCache {
     if ((Test-ServicingRestart) -or (New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired) {throw 'Restart before cleanup.'}
     $session=New-Object -ComObject Microsoft.Update.Session
@@ -1006,6 +1050,7 @@ function Clear-DevCache {
     Write-Status "Free bytes before cleanup $before"
     & dism.exe /Online /Cleanup-Image /StartComponentCleanup /NoRestart
     if ($LASTEXITCODE -ne 0) {throw "DISM returned $LASTEXITCODE"}
+    Clear-BootstrapCopy
     # Remove only reproducible installer downloads in the current user's temp folder.
     $cache=Join-Path $env:TEMP 'chocolatey'
     if (Test-Path -LiteralPath $cache -PathType Container) {
@@ -1147,10 +1192,11 @@ try {
             0 | Set-Content (Join-Path $Root 'restart-count.txt') -Encoding Ascii
             if ($AutoRestart) {Set-ResumeTask}
         } else {Start-Sleep -Seconds 20}
+        Save-Status 'Running'
         Write-Status "BEGIN $Mode on $Machine"
         if ($Mode -eq 'Update') {Install-Updates} else {Start-Install}
     }
-    if ($Mode -eq 'Clean') {Initialize-LocalCopy;Clear-DevCache}
+    if ($Mode -eq 'Clean') {Initialize-LocalCopy;Save-Status 'Running';Write-Status 'BEGIN Clean';Clear-DevCache}
     Invoke-SetupChecks
     if ($Staged) {Clear-ResumeTask}
     if ($ErrorsFound.Count) {
