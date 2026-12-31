@@ -7,7 +7,9 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Plan','Base','VerifyBase','Update','Clean','Install','Verify','Clone','Assistants','Audit','Clock','GuestAgent','ExtendC','Rename','Autologon','HostPlan')][string]$Mode='Plan',
+    [ValidateSet('Plan','Base','VerifyBase','Update','Clean','Install','Verify','Clone','Assistants','Audit','Clock','GuestAgent','ExtendC','Rename','Autologon','HostPlan','Template','SessionState','LoginUpdates','IISCleanup')][string]$Mode='Plan',
+    [string]$GrokInstaller,
+    [ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$GrokSha256,
     [string]$ExpectedMac,
     [string]$NewName,
     [switch]$AutoRestart,
@@ -1073,6 +1075,481 @@ function Clear-DevCache {
     $after=(Get-Volume -DriveLetter C).SizeRemaining
     Write-Status "Free bytes after cleanup $after. Difference $($after-$before)"
 }
+# Optional template steps, kept separate from the unattended base and clone.
+function Get-MaintenanceFolder {
+    $path=Join-Path $env:ProgramFiles 'AGL-Manutencao'
+    $item=[IO.Directory]::CreateDirectory($path)
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Unexpected maintenance link.'}
+    return $path
+}
+function Set-LocalSessionState {
+    $path=Get-MaintenanceFolder
+    $reg=Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\aspnet_state\Parameters'
+    if ($reg.Port -ne 42424 -or $reg.AllowRemoteConnection -ne 0) {throw 'Review ASP.NET State service port and remote connections.'}
+    Start-WebServices
+    $listener=@(Get-NetTCPConnection -LocalPort 42424 -State Listen)
+    $pidState=(Get-CimInstance Win32_Service -Filter "Name='aspnet_state'").ProcessId
+    if (!$listener.Count -or @($listener | Where-Object {$_.LocalAddress -notin '127.0.0.1','::1' -or $_.OwningProcess -ne $pidState}).Count) {
+        throw 'Expected local ASP.NET State service only.'
+    }
+    $backup=Join-Path $path ('IIS-'+(Get-Date -Format 'yyyyMMdd-HHmmssfff'))
+    New-Item -ItemType Directory -Path $backup | Out-Null
+    $files=@{}
+    foreach ($arch in 'Framework64','Framework') {
+        $files[$arch]="$env:windir\Microsoft.NET\$arch\v4.0.30319\Config\web.config"
+        [IO.File]::Copy($files[$arch],"$backup\$arch.bak",$false)
+    }
+    Write-Status "IIS backup $backup"
+    $change={
+        $ErrorActionPreference='Stop'
+        Add-Type -AssemblyName System.Web
+        $c=[System.Web.Configuration.WebConfigurationManager]::OpenWebConfiguration($null)
+        $s=$c.GetSection('system.web/sessionState')
+        if ($s.Mode -notin 'InProc','StateServer' -or
+           ($s.Mode -eq 'StateServer' -and $s.StateConnectionString -ne 'tcpip=loopback:42424')) {
+            throw 'Existing session provider requires manual review.'
+        }
+        $s.Mode='StateServer'
+        $s.StateConnectionString='tcpip=loopback:42424'
+        $s.StateNetworkTimeout=[TimeSpan]::FromSeconds(999999)
+        $s.Timeout=[TimeSpan]::FromMinutes(99999)
+        $s.Cookieless='UseCookies'
+        $s.CookieName='ASP.NET_SessionId'
+        $s.UseHostingIdentity=$true
+        $s.CompressionEnabled=$false
+        $s.RegenerateExpiredSessionId=$false
+        $c.Save([System.Configuration.ConfigurationSaveMode]::Modified)
+    }
+    $edited=@()
+    try {
+        foreach ($arch in 'Framework','Framework64') {
+            $sys=if ($arch -eq 'Framework') {'SysWOW64'} else {'System32'}
+            if ((Get-FileHash $files[$arch]).Hash -ne (Get-FileHash "$backup\$arch.bak").Hash) {throw 'Concurrent configuration change.'}
+            $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($change.ToString()))
+            & "$env:windir\$sys\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -EncodedCommand $encoded
+            if ($LASTEXITCODE) {throw "Session state failed in $arch"}
+            $edited+=$arch
+            $s=([xml](Get-Content -LiteralPath $files[$arch] -Raw)).configuration.'system.web'.sessionState
+            if ($s.mode -ne 'StateServer' -or $s.timeout -ne '99999' -or $s.stateNetworkTimeout -ne '999999') {throw 'Session verification failed.'}
+        }
+    } catch {
+        foreach ($arch in $edited) {[IO.File]::Copy("$backup\$arch.bak",$files[$arch],$true)}
+        throw
+    }
+}
+function Install-DevOffice {
+    $dir=Get-MaintenanceFolder
+    $xml='<Configuration><Add OfficeClientEdition="64" Channel="Current"><Product ID="O365BusinessRetail"><Language ID="pt-br"/></Product></Add><Updates Enabled="TRUE" Channel="Current"/><Display Level="None" AcceptEULA="TRUE"/><Property Name="FORCEAPPSHUTDOWN" Value="FALSE"/><Property Name="AUTOACTIVATE" Value="0"/></Configuration>'
+    $config="$dir\Office.xml"
+    if ((Test-Path $config) -and (Get-Content $config -Raw).Trim() -ne $xml) {throw 'Review existing Office.xml.'}
+    $key='HKLM:\SOFTWARE\Microsoft\Office\ClickToRun\Configuration'
+    $inventory=Get-Inventory
+    if (Test-Path $key) {
+        if (!$inventory.ContainsKey('office365business')) {throw 'Existing Office is not managed by this kit.'}
+    } else {
+        if ($inventory.ContainsKey('office365business')) {throw 'Review partial Office installation.'}
+        $previous=Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+            Where-Object DisplayName -Match '^Microsoft (Office|365|Project|Visio)'
+        if ($previous) {throw 'Review existing Office components first.'}
+        Set-Content -LiteralPath $config -Value $xml -Encoding Ascii
+        $short=(New-Object -ComObject Scripting.FileSystemObject).GetFile($config).ShortPath
+        if ($short -match ' ') {throw 'Office requires a configuration path without spaces.'}
+        & $Choco install office365business -y --no-progress --source $Feed --params "/configpath:$short" --execution-timeout=5400
+        if ($LASTEXITCODE -notin 0,3010) {throw "Office exit $LASTEXITCODE"}
+    }
+    $o=Get-ItemProperty $key
+    if ($o.ProductReleaseIds -ne 'O365BusinessRetail' -or $o.ClientCulture -ne 'pt-br' -or $o.Platform -ne 'x64' -or $o.UpdatesEnabled -ne 'True') {throw 'Review Office edition, language and updates.'}
+    if (!(Test-Path $config)) {Set-Content -LiteralPath $config -Value $xml -Encoding Ascii}
+    foreach ($app in 'WINWORD','EXCEL','POWERPNT','OUTLOOK') {
+        if (!(Test-Path "$env:ProgramFiles\Microsoft Office\root\Office16\$app.exe")) {throw "Missing $app"}
+    }
+}
+function Install-ProfileTools {
+    foreach ($id in 'Anomaly.OpenCode','Anomaly.OpenCode.Desktop') {
+        & winget.exe list --id $id --exact --source winget --disable-interactivity --accept-source-agreements | Out-Null
+        if ($LASTEXITCODE -eq 0) {continue}
+        & winget.exe install --id $id --exact --scope user --source winget --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
+        if ($LASTEXITCODE -ne 0) {throw "WinGet $id exit $LASTEXITCODE"}
+    }
+    $grok="$env:USERPROFILE\.grok\bin\grok.exe"
+    if (!(Test-Path $grok)) {
+        if (!$GrokInstaller -or !$GrokSha256) {throw 'Supply the reviewed official Grok Windows installer and SHA-256, or install Grok first.'}
+        $file=Get-Item -LiteralPath $GrokInstaller
+        if ($file.Extension -ne '.ps1' -or (Get-FileHash $file.FullName).Hash -ne $GrokSha256) {throw 'Grok installer mismatch.'}
+        & $PSExe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $file.FullName
+        if ($LASTEXITCODE -or !(Test-Path $grok)) {throw 'Check the Grok CLI installation.'}
+    }
+    & $grok --version
+    if ($LASTEXITCODE) {throw 'Grok CLI check failed.'}
+}
+function Disable-ArcTrayStartup {
+    $key='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
+    $name='AzureArcSetup'
+    $run=Get-Item -LiteralPath $key
+    $entry=$run.GetValue($name)
+    if (!$entry) {return}
+    $expected="$env:SystemRoot\AzureArcSetup\Systray\AzureArcSysTray.exe"
+    if ($entry.Trim('"') -ne $expected -or $run.GetValueKind($name) -ne 'ExpandString') {throw 'Review nonstandard AzureArcSetup startup entry.'}
+    $entry=$run.GetValue($name,$null,'DoNotExpandEnvironmentNames')
+    $backup=Join-Path (Get-MaintenanceFolder) 'AzureArcSetup-Run.txt'
+    if (!(Test-Path $backup)) {Set-Content -LiteralPath $backup -Value $entry -Encoding Unicode}
+    if ((Get-Content -LiteralPath $backup -Raw).Trim() -ne $entry) {throw 'Check startup backup first.'}
+    Remove-ItemProperty -LiteralPath $key -Name $name
+    if ((Get-Item -LiteralPath $key).GetValue($name)) {throw 'Azure Arc tray startup still present.'}
+}
+function Set-DevDesktop {
+    $theme='HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+    if (!(Test-Path $theme)) {New-Item $theme -Force | Out-Null}
+    foreach ($name in 'AppsUseLightTheme','SystemUsesLightTheme') {
+        New-ItemProperty -Path $theme -Name $name -Value 0 -PropertyType DWord -Force | Out-Null
+    }
+    $folder="$env:LOCALAPPDATA\AGL\Identidade"
+    [void][IO.Directory]::CreateDirectory($folder)
+    $wall=Join-Path $folder 'Identidade-Desktop.ps1'
+    $body=@'
+# Wallpaper for the interactive user.
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -Namespace DesktopI9 -Name Native -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, SetLastError=true)] public static extern bool SystemParametersInfo(int action, int param, string file, int flags);'
+$computer = [Environment]::MachineName.ToUpperInvariant()
+$ip = $null
+for ($i=0; $i -lt 20; $i++) {
+    $ips = foreach ($nic in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+        if ($nic.OperationalStatus -ne 'Up' -or $nic.NetworkInterfaceType -eq 'Loopback') { continue }
+        $properties = $nic.GetIPProperties()
+        if ($properties.GatewayAddresses.Address.AddressFamily -notcontains 'InterNetwork') { continue }
+        foreach ($entry in $properties.UnicastAddresses) {
+            if ($entry.Address.AddressFamily -eq 'InterNetwork' -and $entry.Address.IPAddressToString -notlike '169.254.*') {
+                $entry.Address.IPAddressToString
+            }
+        }
+    }
+    $ip = $ips | Sort-Object | Select-Object -First 1
+    if ($ip) { break }
+    Start-Sleep -Seconds 2
+}
+if (!$ip) { $ip = 'Sem IPv4' }
+$size = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+$w = $size.Width
+$h = $size.Height
+$unit = [Math]::Min($w/16.0, $h/9.0)
+$img = [Drawing.Bitmap]::new($w,$h)
+$g = [Drawing.Graphics]::FromImage($img)
+$font1 = [Drawing.Font]::new('Segoe UI Semibold',[single]($unit * 0.88),[Drawing.GraphicsUnit]::Pixel)
+$font2 = [Drawing.Font]::new('Consolas',[single]($unit * 0.46),[Drawing.GraphicsUnit]::Pixel)
+$fmt = [Drawing.StringFormat]::new()
+$fmt.Alignment = 'Center'
+$fmt.LineAlignment = 'Center'
+$file = Join-Path $PSScriptRoot 'Identidade.bmp'
+try {
+    $g.Clear([Drawing.Color]::Black)
+    $g.TextRenderingHint = 'AntiAliasGridFit'
+    $g.DrawString($computer,$font1,[Drawing.Brushes]::White,[single]($w*0.58),[single]($h*0.45),$fmt)
+    $g.DrawString($ip,$font2,[Drawing.Brushes]::Gainsboro,[single]($w*0.58),[single]($h*0.45+$unit*0.86),$fmt)
+    $img.Save($file,[Drawing.Imaging.ImageFormat]::Bmp)
+} finally {
+    $fmt.Dispose()
+    $font1.Dispose()
+    $font2.Dispose()
+    $g.Dispose()
+    $img.Dispose()
+}
+Set-ItemProperty 'HKCU:\Control Panel\Desktop' WallpaperStyle '6'
+Set-ItemProperty 'HKCU:\Control Panel\Desktop' TileWallpaper '0'
+Set-ItemProperty 'HKCU:\Control Panel\Colors' Background '0 0 0'
+if (![DesktopI9.Native]::SystemParametersInfo(20,0,$file,3)) { throw 'Falha ao aplicar o papel de parede.' }
+"$computer $ip $w x $h" | Set-Content (Join-Path $PSScriptRoot 'Identidade.txt') -Encoding UTF8
+'@
+    Set-Content -LiteralPath $wall -Value $body -Encoding UTF8
+    $shell=New-Object -ComObject WScript.Shell
+    $link=$shell.CreateShortcut(([Environment]::GetFolderPath('Startup')+'\Identidade do Windows.lnk'))
+    $link.TargetPath=$PSExe
+    $link.Arguments='-NoProfile -NonInteractive -WindowStyle Hidden -File "'+$wall+'"'
+    $link.WorkingDirectory=$folder
+    $link.Save()
+    & $PSExe -NoProfile -NonInteractive -File $wall
+    if ($LASTEXITCODE) {throw 'Desktop wallpaper failed.'}
+    $desk=[Environment]::GetFolderPath('DesktopDirectory')
+    $apps=Get-StartApps
+    foreach ($app in 'Claude','ChatGPT','Grok Build','OpenCode') {
+        $entry=$apps | Where-Object Name -eq $app | Select-Object -First 1
+        if (!$entry -and $app -eq 'ChatGPT') {$entry=$apps | Where-Object AppID -like 'OpenAI.Codex_2p2nqsd0c76g0!*' | Select-Object -First 1}
+        if (!$entry) {Write-Warning "Check Start Menu shortcut for $app";continue}
+        if (!(Test-Path "$desk\$app.lnk")) {
+            $link=$shell.CreateShortcut("$desk\$app.lnk")
+            $link.TargetPath="$env:windir\explorer.exe"
+            $link.Arguments='shell:AppsFolder\'+$entry.AppID
+            $link.Save()
+        }
+    }
+    if (!(Test-Path "$desk\Grok.lnk") -and !(Test-Path "$desk\Grok.url")) {
+        $link=$shell.CreateShortcut("$desk\Grok.url")
+        $link.TargetPath='https://grok.com/'
+        $link.Save()
+    }
+    if (!(Test-Path "$desk\PowerShell 7.lnk")) {
+        $link=$shell.CreateShortcut("$desk\PowerShell 7.lnk")
+        $link.TargetPath=(Get-PowerShell7Path)
+        $link.Save()
+    }
+    $file="$env:LOCALAPPDATA\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json"
+    if (!(Test-Path $file)) {throw 'Open Terminal once to create its settings and retry.'}
+    $json=[IO.File]::ReadAllText($file)
+    $profile=($json | ConvertFrom-Json).profiles.list | Where-Object {$_.source -eq 'Windows.Terminal.PowershellCore' -and !$_.hidden} | Select-Object -First 1
+    $pattern='("defaultProfile"\s*:\s*")\{?[a-f0-9-]{36}\}?(")'
+    if (!$profile.guid -or [regex]::Matches($json,$pattern,'IgnoreCase').Count -ne 1) {throw 'Review Windows Terminal settings manually.'}
+    $new=$json -replace $pattern,('$1'+$profile.guid+'$2')
+    if (($new | ConvertFrom-Json).defaultProfile -ne $profile.guid) {throw 'Terminal profile mismatch.'}
+    if ($new -ne $json) {
+        [IO.File]::Copy($file,"$file.$(Get-Date -Format yyyyMMddHHmmss).bak",$false)
+        [IO.File]::WriteAllText($file,$new,[Text.UTF8Encoding]::new($false))
+    }
+}
+function Set-WeeklyIISCleanup {
+    $dir=Get-MaintenanceFolder
+    $path=Join-Path $dir 'Limpar-IIS-Dev.ps1'
+    $body=@'
+#requires -Version 5.1
+# Local development only. Default IIS daily W3C files, no custom paths.
+[CmdletBinding(SupportsShouldProcess)]
+param()
+$ErrorActionPreference='Stop'
+$root=$env:SystemDrive+'\'
+foreach ($part in 'inetpub','logs','LogFiles') {
+    $root=Join-Path $root $part
+    if (!(Test-Path -LiteralPath $root -PathType Container)) {return}
+    if ((Get-Item -LiteralPath $root -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Unexpected IIS path link.'}
+}
+$cutoff=[datetime]::UtcNow.AddDays(-1)
+$count=0
+$bytes=0L
+$busy=0
+foreach ($site in Get-ChildItem -LiteralPath $root -Directory) {
+    if ($site.Name -notmatch '^W3SVC[0-9]+$' -or ($site.Attributes -band [IO.FileAttributes]::ReparsePoint)) {continue}
+    foreach ($file in Get-ChildItem -LiteralPath $site.FullName -File -Filter 'u_ex*.log') {
+        if ($file.Name -notmatch '^u_ex[0-9]{6}\.log$' -or $file.LastWriteTimeUtc -ge $cutoff -or
+            ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {continue}
+        if ($file.Name -in ('u_ex'+(Get-Date -Format yyMMdd)+'.log'),('u_ex'+[datetime]::UtcNow.ToString('yyMMdd')+'.log')) {continue}
+        if (!$PSCmdlet.ShouldProcess($file.FullName,'Remove closed IIS development log')) {continue}
+        try {
+            $h=[IO.File]::Open($file.FullName,'Open','Read','None')
+            $h.Dispose()
+            Remove-Item -LiteralPath $file.FullName -ErrorAction Stop
+            $count++
+            $bytes+=$file.Length
+        } catch [IO.IOException] { $busy++ }
+    }
+}
+"Removed=$count Bytes=$bytes Busy=$busy"
+'@
+    [void][scriptblock]::Create($body)
+    $name='AGL-IIS-Limpeza-Semanal'
+    $old=Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue
+    if ($old -and ($old.State -eq 'Running' -or $old.Actions.Arguments -notlike "*$path*")) {throw 'Review existing IIS task.'}
+    [IO.File]::WriteAllText($path,$body,[Text.UTF8Encoding]::new($false))
+    $action=New-ScheduledTaskAction -Execute $PSExe -WorkingDirectory $dir -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "'+$path+'"')
+    $trigger=New-ScheduledTaskTrigger -Weekly -WeeksInterval 1 -DaysOfWeek Sunday -At '03:00'
+    $settings=New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
+    $principal=New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
+    Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+    if ((Get-ScheduledTask -TaskName $name).State -ne 'Ready') {throw 'Check weekly IIS cleanup.'}
+}
+function Set-LoginUpdates {
+    $dir=Get-MaintenanceFolder
+    $file="$dir\Atualizar-Login.ps1"
+    $body=@'
+#requires -Version 5.1
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][ValidateSet('Maquina','Perfil')][string]$Area,
+    [switch]$Conferir
+)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$dir = if ($Area -eq 'Maquina') { $PSScriptRoot } else { "$env:LOCALAPPDATA\AGL-Manutencao" }
+[IO.Directory]::CreateDirectory($dir) | Out-Null
+$log = "$dir\$Area.log"
+if ((Test-Path $log) -and (Get-Item $log).Length -gt 1MB) {
+    [IO.File]::Copy($log,"$log.old",$true)
+    [IO.File]::Delete($log)
+}
+$script:falhas = 0
+function Registrar([string]$texto) {
+    Add-Content -LiteralPath $log -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $texto" -Encoding UTF8
+}
+function Falha([string]$texto) {
+    $script:falhas++
+    Registrar "ERRO $texto"
+}
+function Ocupado([string[]]$nomes) {
+    return [bool](Get-Process -Name $nomes -ErrorAction SilentlyContinue)
+}
+function Executar([string]$nome,[string]$exe,[string]$opcoes,[int]$limite=600) {
+    # Sem entrada interativa. Apenas o resultado vai ao log.
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo.FileName = $exe
+    $proc.StartInfo.Arguments = $opcoes
+    $proc.StartInfo.UseShellExecute = $false
+    $proc.StartInfo.CreateNoWindow = $true
+    $proc.StartInfo.RedirectStandardInput = $true
+    $proc.StartInfo.RedirectStandardOutput = $true
+    $proc.StartInfo.RedirectStandardError = $true
+    try {
+        Registrar "Inicio $nome"
+        [void]$proc.Start()
+        $proc.StandardInput.Close()
+        $proc.BeginOutputReadLine()
+        $proc.BeginErrorReadLine()
+        if (!$proc.WaitForExit($limite*1000)) {
+            Falha "$nome excedeu o prazo, processo mantido"
+            throw 'Prazo'
+        }
+        $rc = $proc.ExitCode
+        if ($rc -in 3010,1641) {
+            Registrar "$nome requer reinicio ($rc)"
+            throw 'Reinicio pendente'
+        } elseif ($rc -eq 0 -or ($nome -like 'WinGet *' -and $rc -eq -1978335189)) {
+            Registrar "OK $nome ($rc)"
+        } else { Falha "$nome ($rc)" }
+    } finally { $proc.Dispose() }
+}
+function AtualizarPacotes {
+    $choco = 'C:\ProgramData\chocolatey\bin\choco.exe'
+    $fixos = 'python','python3','python312','openjdk','sqllocaldb','sql-server-2025'
+    Registrar "Chocolatey conferir. Preservar $fixos"
+    $linhas = & $choco outdated --limit-output --no-color
+    if ($LASTEXITCODE -notin 0,2) { throw "Chocolatey $LASTEXITCODE" }
+    foreach ($linha in $linhas) {
+        if ($linha -notmatch '^([\w.-]+)\|[^|]+\|[^|]+\|(true|false)$') { continue }
+        $id = $Matches[1]
+        if ($Matches[2] -eq 'true' -or $id -in $fixos) { Registrar "Fixo $id"; continue }
+        if (!(Test-Path -LiteralPath "C:\ProgramData\chocolatey\lib\$id\$id.nuspec")) { continue }
+        if ($Conferir) { Registrar "Disponivel $id"; continue }
+        $op = "upgrade $id -y --no-progress --fail-on-not-installed --use-package-exit-codes"
+        if ($id -eq 'office365business') {
+            $cfg = (New-Object -ComObject Scripting.FileSystemObject).GetFile("$PSScriptRoot\Office.xml").ShortPath
+            if ($cfg -notmatch '^[a-z]:[\\\w.~-]+$') { throw 'Office.xml' }
+            $op += " --params `"/configpath:$cfg`""
+        }
+        Executar "Chocolatey $id" $choco $op 5400
+    }
+    Registrar 'Chocolatey conferido'
+    $office = Get-ScheduledTask -TaskPath '\Microsoft\Office\' -TaskName 'Office Automatic Updates 2.0' -ErrorAction SilentlyContinue
+    if ($office -and $office.State -eq 'Ready') {
+        if (!$Conferir) { $office | Start-ScheduledTask }
+        Registrar 'Office Click-to-Run habilitado'
+    }
+}
+function AtualizarMsix([string]$nome,[string]$familia,[string]$url) {
+    $atual = Get-AppxPackage -Name $nome | Where-Object PackageFamilyName -eq $familia
+    if (!$atual) { Falha "MSIX $nome ausente"; return }
+    Registrar "MSIX $nome $($atual.Version)"
+    if ($Conferir) { return }
+    if (Get-Process | Where-Object { $_.Path -like "$($atual.InstallLocation)\*" }) {
+        Registrar "Adiado $nome em uso"
+        return
+    }
+    $tmp = Join-Path $dir ([guid]::NewGuid().ToString()+'.msix')
+    $etag = "$dir\$nome-$($atual.Version).etag"
+    try {
+        $opts = @('--fail','--silent','--location','--proto','=https','--max-time','900','--etag-save',"$tmp.tag")
+        if (Test-Path $etag) { $opts += '--etag-compare',$etag }
+        $http = & "$env:SystemRoot\System32\curl.exe" @opts -o $tmp -w '%{http_code}' $url
+        if ($http -eq '304') { Registrar "$nome sem mudanca"; return }
+        if ($LASTEXITCODE -ne 0 -or $http -ne '200') { throw 'Download' }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [IO.Compression.ZipFile]::OpenRead($tmp)
+        try {
+            $reader = [IO.StreamReader]::new($zip.GetEntry('AppxManifest.xml').Open())
+            try { $identidade = ([xml]$reader.ReadToEnd()).Package.Identity } finally { $reader.Dispose() }
+        } finally { $zip.Dispose() }
+        if ($identidade.Name -ne $nome -or $identidade.Publisher -ne $atual.Publisher) { throw 'Identidade' }
+        if ([version]$identidade.Version -gt [version]$atual.Version) {
+            if ((Get-AuthenticodeSignature -FilePath $tmp).Status -ne 'Valid') { throw 'Assinatura' }
+            Add-AppxPackage -Path $tmp
+            Registrar "Instalado $nome $($identidade.Version)"
+        } elseif (Test-Path "$tmp.tag") { [IO.File]::Copy("$tmp.tag",$etag,$true) }
+    } finally {
+        [IO.File]::Delete($tmp)
+        [IO.File]::Delete("$tmp.tag")
+    }
+}
+function AtualizarPerfil {
+    $wg = "$env:LOCALAPPDATA\Microsoft\WindowsApps\winget.exe"
+    $modo = if ($Conferir) { 'list' } else { 'upgrade' }
+    foreach ($id in 'Microsoft.PowerShell','Anomaly.OpenCode','Anomaly.OpenCode.Desktop') {
+        $op = "$modo --id $id --exact --source winget --disable-interactivity --accept-source-agreements"
+        if (!$Conferir) {
+            if (($id -eq 'Microsoft.PowerShell' -and (Ocupado 'pwsh')) -or
+                ($id -like 'Anomaly.*' -and (Ocupado @('opencode','opencode-desktop','opencode-cli')))) {
+                Registrar "Adiado $id em uso"
+                continue
+            }
+            $op += ' --silent --accept-package-agreements'
+        }
+        Executar "WinGet $id" $wg $op 1200
+    }
+    $clis = [ordered]@{
+        claude = "$env:USERPROFILE\.local\bin\claude.exe"
+        codex = "$env:LOCALAPPDATA\Programs\OpenAI\Codex\bin\codex.exe"
+        grok = "$env:USERPROFILE\.grok\bin\grok.exe"
+        agy = "$env:LOCALAPPDATA\agy\bin\agy.exe"
+        'cursor-agent' = "$env:LOCALAPPDATA\cursor-agent\cursor-agent.cmd"
+    }
+    foreach ($nome in $clis.Keys) {
+        $exe = $clis[$nome]
+        if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { Falha "$nome ausente"; continue }
+        if ($Conferir) { Registrar "Encontrado $nome"; continue }
+        if (Ocupado $nome) { Registrar "Adiado $nome em uso"; continue }
+        if ($nome -eq 'cursor-agent') {
+            Executar $nome "$env:SystemRoot\System32\cmd.exe" ('/d /s /c ""{0}" update --channel cursor"' -f $exe)
+        } else { Executar $nome $exe 'update' }
+    }
+    try { AtualizarMsix 'Claude' 'Claude_pzs8sxrjxfjjc' 'https://claude.ai/api/desktop/win32/x64/msix/latest/redirect' }
+    catch { Falha "Claude MSIX linha $($_.InvocationInfo.ScriptLineNumber)" }
+    try { AtualizarMsix 'OpenAI.Codex' 'OpenAI.Codex_2p2nqsd0c76g0' 'https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix' }
+    catch { Falha "OpenAI MSIX linha $($_.InvocationInfo.ScriptLineNumber)" }
+}
+try {
+    Registrar "Inicio $Area conferir=$Conferir"
+    if (!$Conferir) {
+        for ($i=0; $i -lt 60; $i++) {
+            $ocupada = (Ocupado @('choco','setup','msiexec')) -or
+                ((Get-ScheduledTask -TaskName DevServer2025-Resume -ErrorAction SilentlyContinue).State -eq 'Running') -or
+                ($Area -eq 'Perfil' -and (Get-ScheduledTask -TaskName AGL-Atualizar-Maquina).State -eq 'Running')
+            if (!$ocupada) { break }
+            Start-Sleep -Seconds 30
+        }
+        if ($ocupada) { Registrar 'Adiado por instalacao em andamento'; exit 0 }
+    }
+    if ($Area -eq 'Maquina') { AtualizarPacotes } else { AtualizarPerfil }
+} catch { Falha "Interrupcao linha $($_.InvocationInfo.ScriptLineNumber) $($_.Exception.GetType().Name)" }
+Registrar "Fim $Area falhas=$script:falhas"
+if ($script:falhas) { exit 1 }
+exit 0
+'@
+    [void][scriptblock]::Create($body)
+    $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    foreach ($area in 'Maquina','Perfil') {
+        $old=Get-ScheduledTask -TaskPath '\' -TaskName "AGL-Atualizar-$area" -ErrorAction SilentlyContinue
+        if ($old -and ($old.State -eq 'Running' -or $old.Actions.Arguments -notlike "*$file*")) {throw "Review task $area"}
+    }
+    [IO.File]::WriteAllText($file,$body,[Text.UTF8Encoding]::new($false))
+    foreach ($area in 'Maquina','Perfil') {
+        $taskName="AGL-Atualizar-$area"
+        $level=if ($area -eq 'Maquina') {'Highest'} else {'Limited'}
+        $trigger=New-ScheduledTaskTrigger -AtLogOn -User $sid
+        $trigger.Delay=if ($area -eq 'Maquina') {'PT1M'} else {'PT2M'}
+        $principal=New-ScheduledTaskPrincipal -UserId $sid -LogonType Interactive -RunLevel $level
+        $options=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 4)
+        $argsLine='-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "'+$file+'" -Area '+$area
+        $action=New-ScheduledTaskAction -Execute $PSExe -Argument $argsLine -WorkingDirectory $dir
+        Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Trigger $trigger -Settings $options -Force | Out-Null
+        if ((Get-ScheduledTask -TaskName $taskName).State -ne 'Ready') {throw "Task $taskName is not ready."}
+    }
+}
+
 function Start-Install {
     Invoke-Step 'Sao Paulo time zone and Windows Time service' {Set-ServerClock}
     if (Confirm-ServerClock -Resync) {Write-Status 'OK    Clock synchronized'}
@@ -1120,6 +1597,7 @@ function Start-Install {
     }
 }
 function Invoke-SetupChecks {
+    if ($Mode -in 'SessionState','Template','LoginUpdates','IISCleanup') {return}
     if ($Mode -notin 'Update','Clean','Assistants') {Test-Setup}
     if ($Mode -in 'Install','Base','Assistants') {Invoke-AiTools -Install}
     elseif ($Mode -in 'Verify','VerifyBase' -and !$RepairClock) {Invoke-AiTools}
@@ -1127,7 +1605,7 @@ function Invoke-SetupChecks {
 if ($Mode -eq 'Plan') {
     $target=if ($ProfileOS -eq 'Auto') {Get-DevPlatform} else {$ProfileOS}
     $planned=if ($target -eq 'Windows11') {$ClientFeatures} else {$Features}
-    [pscustomobject]@{Platform=$target;TimeZone=$Tz;Features=$planned;WinGet='Microsoft.PowerShell';Packages=$Packages;AiComponents=@($AiTools.Keys);Versions=$Versions;CertificateYears=10;AutoRestart=[bool]$AutoRestart;Mode=$Mode}
+    [pscustomobject]@{Platform=$target;TimeZone=$Tz;Features=$planned;WinGet='Microsoft.PowerShell';Packages=$Packages;AiComponents=@($AiTools.Keys);Versions=$Versions;CertificateYears=10;AutoRestart=[bool]$AutoRestart;Mode=$Mode;OptionalTemplate=@('IIS StateServer','office365business','Anomaly.OpenCode','Anomaly.OpenCode.Desktop','Grok CLI','Desktop','Azure Arc tray off','IISCleanup','LoginUpdates')}
     return
 }
 if ($Mode -eq 'HostPlan') {
@@ -1186,6 +1664,18 @@ try {$acquired=$lock.WaitOne(0)} catch [Threading.AbandonedMutexException] {$acq
 if (!$acquired) {throw 'Setup is already running.'}
 try {
     [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
+    if ($Mode -in 'Template','SessionState','LoginUpdates','IISCleanup') {
+        if (Get-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue) {throw 'Complete setup before changing the template.'}
+        if ($Mode -in 'Template','SessionState') {Invoke-Step 'ASP.NET StateServer' {Set-LocalSessionState}}
+        if ($Mode -in 'Template','IISCleanup') {Invoke-Step 'Weekly development IIS logs' {Set-WeeklyIISCleanup}}
+        if ($Mode -eq 'Template') {
+            Invoke-Step 'Disable Azure Arc tray startup' {Disable-ArcTrayStartup}
+            Invoke-Step 'Microsoft 365 Apps for business' {Install-DevOffice}
+            Invoke-Step 'OpenCode and Grok CLI' {Install-ProfileTools}
+            Invoke-Step 'Desktop and Windows Terminal' {Set-DevDesktop}
+        }
+        if ($Mode -in 'Template','LoginUpdates' -and !$ErrorsFound.Count) {Invoke-Step 'Updates at login' {Set-LoginUpdates}}
+    }
     if ($Mode -in 'Install','Base','Clone','Update') {
         Initialize-LocalCopy
         if (!$Resume) {
